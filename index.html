@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rekap Qty Produk</title>
+
+<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
+
+<!-- Firebase -->
+<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js"></script>
+
+<!-- Excel -->
+<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+
+<!-- PDF -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.5.29/jspdf.plugin.autotable.min.js"></script>
+
+<!-- CAMERA SCAN -->
+<script src="https://unpkg.com/html5-qrcode"></script>
+
+<style>
+  body { background:#fff8e1; font-size:15px; }
+  .header {
+    background:linear-gradient(135deg,#d32f2f,#fbc02d);
+    color:#fff;padding:12px;border-radius:8px;
+    font-weight:bold;text-align:center;margin-bottom:10px;
+  }
+  .btn-primary { background:#d32f2f;border:none; }
+  .btn-success { background:#fbc02d;border:none;color:#000; }
+  input,button { font-size:16px; }
+</style>
+</head>
+
+<body class="container-fluid p-3">
+
+<div class="header">REKAP QTY PRODUK</div>
+
+<input id="kode" class="form-control form-control-lg mb-2"
+ placeholder="Scan Barcode / Input PLU"
+ onchange="lookupKode()"
+ onkeyup="if(event.key==='Enter') lookupKode()">
+
+<button class="btn btn-secondary w-100 mb-2" onclick="openScanner()">Scan Kamera</button>
+
+<div id="reader" style="width:100%;display:none;"></div>
+
+<input id="descp" class="form-control mb-2" placeholder="Deskripsi" readonly>
+<input id="oldQty" class="form-control mb-2" placeholder="Qty Sebelumnya" readonly>
+<input id="qtyInput" class="form-control form-control-lg mb-3" placeholder="Qty Input" type="number">
+
+<button class="btn btn-primary w-100 btn-lg mb-3" onclick="simpan()">Simpan</button>
+
+<div id="formTambah" class="border border-danger rounded p-3 mb-3 d-none bg-white">
+  <h6 class="text-danger">Tambah Item Baru</h6>
+  <input id="newPlu" class="form-control mb-2" placeholder="PLU">
+  <input id="newDesc" class="form-control mb-2" placeholder="Deskripsi">
+  <button class="btn btn-success w-100" onclick="simpanItemBaru()">Simpan Item</button>
+</div>
+
+<hr>
+
+<input id="search" class="form-control mb-2" placeholder="Cari PLU / Deskripsi" onkeyup="onSearch()">
+
+<div class="d-grid gap-2 mb-2">
+  <button class="btn btn-success" onclick="exportExcel()">Export Excel</button>
+  <button class="btn btn-danger" onclick="exportPDF()">Export PDF</button>
+</div>
+
+<div class="table-responsive">
+<table class="table table-bordered table-sm">
+<thead class="table-dark text-white">
+<tr><th>No</th><th>PLU</th><th>Deskripsi</th><th>Qty</th><th>Aksi</th></tr>
+</thead>
+<tbody id="tableBody"></tbody>
+</table>
+</div>
+
+<nav><ul class="pagination pagination-sm" id="pagination"></ul></nav>
+
+<script>
+
+/* ================= FIREBASE ================= */
+firebase.initializeApp({
+  apiKey:"AIzaSyD_I1HSrulXlPCj9_U_FhSfsYQhz-DxbMk",
+  authDomain:"dbplu-62d92.firebaseapp.com",
+  projectId:"dbplu-62d92"
+});
+const db=firebase.firestore();
+
+/* ================= GLOBAL ================= */
+let allData=[],currentPage=1,limit=10,lastBarcode="";
+let scanner=null;
+const increment=firebase.firestore.FieldValue.increment;
+
+/* ================= INIT ================= */
+window.onload=()=>setTimeout(()=>kode.focus(),200);
+
+/* ================= RESET FORM TAMBAH ================= */
+function resetFormTambah(){
+  newPlu.value=""; 
+  newDesc.value=""; 
+  lastBarcode="";
+}
+
+/* ================= CAMERA ================= */
+function openScanner(){
+  if(scanner) return; // proteksi double instance
+
+  reader.style.display="block";
+  scanner=new Html5Qrcode("reader");
+
+  scanner.start(
+    { facingMode:"environment" },
+    { fps:10, qrbox:250 },
+    code=>{
+      scanner.stop().then(()=>{
+        scanner=null;
+        reader.style.display="none";
+        kode.value=code;
+        lookupKode();
+      });
+    }
+  );
+}
+
+/* ================= LOOKUP ================= */
+async function lookupKode(){
+  formTambah.classList.add("d-none");
+  descp.value=""; 
+  oldQty.value="";
+
+  let input=kode.value.trim(); 
+  if(!input) return;
+
+  if(input.length>6){
+    let bc=input.slice(0,-1); 
+    lastBarcode=bc;
+
+    let s=await db.collection("datasumber")
+      .where("BARCODE","==",bc)
+      .limit(1).get();
+
+    if(!s.empty){
+      let d=s.docs[0].data();
+      kode.value=d.PLU; 
+      descp.value=d.DESKRIPSI;
+      await loadOldQty(d.PLU);
+      return setTimeout(()=>qtyInput.focus(),100);
+    }
+  }
+
+  let p=await db.collection("datasumber")
+    .where("PLU","==",input)
+    .limit(1).get();
+
+  if(!p.empty){
+    let d=p.docs[0].data();
+    kode.value=d.PLU; 
+    descp.value=d.DESKRIPSI;
+    await loadOldQty(d.PLU);
+    return setTimeout(()=>qtyInput.focus(),100);
+  }
+
+  resetFormTambah();
+  formTambah.classList.remove("d-none");
+}
+
+/* ================= OLD QTY ================= */
+async function loadOldQty(plu){
+  let s=await db.collection("Laporan").doc(plu).get();
+  oldQty.value=s.exists?s.data().Qty:0;
+}
+
+/* ================= SIMPAN ITEM BARU ================= */
+async function simpanItemBaru(){
+  if(!newPlu.value||!newDesc.value) 
+    return alert("Lengkapi data");
+
+  await db.collection("datasumber").add({
+    PLU:newPlu.value.trim(),
+    DESKRIPSI:newDesc.value.trim(),
+    BARCODE:lastBarcode||""
+  });
+
+  kode.value=newPlu.value; 
+  descp.value=newDesc.value; 
+  oldQty.value=0;
+
+  resetFormTambah(); 
+  formTambah.classList.add("d-none");
+
+  setTimeout(()=>qtyInput.focus(),100);
+}
+
+/* ================= SIMPAN ================= */
+async function simpan(){
+  let plu=kode.value.trim();
+  let desc=descp.value.trim();
+  let qty=parseInt(qtyInput.value);
+
+  if(!plu || !desc || isNaN(qty))
+    return alert("Data belum lengkap");
+
+  let ref=db.collection("Laporan").doc(plu);
+
+  await ref.set({
+    PLU:plu,
+    DESCP:desc,
+    Qty:increment(qty)
+  },{merge:true});
+
+  kode.value="";
+  descp.value="";
+  qtyInput.value="";
+  oldQty.value="";
+  resetFormTambah();
+
+  setTimeout(()=>kode.focus(),100);
+  loadData();
+}
+
+/* ================= LOAD ================= */
+function loadData(){
+  db.collection("Laporan")
+    .orderBy("DESCP")
+    .get()
+    .then(s=>{
+      allData=s.docs.map(d=>d.data());
+      renderTable();
+    });
+}
+
+/* ================= SEARCH ================= */
+function onSearch(){ 
+  currentPage=1; 
+  renderTable(); 
+}
+
+/* ================= RENDER ================= */
+function renderTable(){
+  let q=search.value.toLowerCase();
+
+  let f=allData.filter(d=>
+    (d.PLU||"").toLowerCase().includes(q) ||
+    (d.DESCP||"").toLowerCase().includes(q)
+  );
+
+  let start=(currentPage-1)*limit;
+
+  tableBody.innerHTML=f.slice(start,start+limit).map((d,i)=>`
+    <tr>
+      <td>${start+i+1}</td>
+      <td>${d.PLU}</td>
+      <td>${d.DESCP}</td>
+      <td>${d.Qty}</td>
+      <td>
+        <button class="btn btn-sm btn-danger" 
+        onclick="hapus('${d.PLU}')">Hapus</button>
+      </td>
+    </tr>`).join("");
+
+  renderPagination(f.length);
+}
+
+function renderPagination(total){
+  let p=Math.ceil(total/limit);
+  let h="";
+  for(let i=1;i<=p;i++){
+    h+=`<li class="page-item ${i===currentPage?'active':''}">
+    <a class="page-link" href="#" 
+    onclick="currentPage=${i};renderTable()">${i}</a></li>`;
+  }
+  pagination.innerHTML=h;
+}
+
+function hapus(plu){
+  if(confirm("Hapus?"))
+    db.collection("Laporan").doc(plu)
+      .delete().then(loadData);
+}
+
+/* ================= EXPORT ================= */
+function exportExcel(){
+  if(!allData.length)
+    return alert("Data kosong");
+
+  let ws=XLSX.utils.json_to_sheet(
+    allData.map((d,i)=>({
+      No:i+1,
+      PLU:d.PLU,
+      DESCP:d.DESCP,
+      Qty:d.Qty
+    }))
+  );
+
+  let wb=XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb,ws,"Laporan");
+  XLSX.writeFile(wb,"Laporan_Qty.xlsx");
+}
+
+function exportPDF(){
+  if(!allData.length)
+    return alert("Data kosong");
+
+  const {jsPDF}=window.jspdf;
+  let doc=new jsPDF();
+
+  doc.text("LAPORAN QTY PRODUK",14,15);
+
+  doc.autoTable({
+    startY:20,
+    head:[["No","PLU","Deskripsi","Qty"]],
+    body:allData.map((d,i)=>[
+      i+1,d.PLU,d.DESCP,d.Qty
+    ]),
+    styles:{fontSize:9},
+    headStyles:{fillColor:[211,47,47]}
+  });
+
+  doc.save("Laporan_Qty.pdf");
+}
+
+/* ================= START ================= */
+loadData();
+
+</script>
+
+</body>
+</html>
